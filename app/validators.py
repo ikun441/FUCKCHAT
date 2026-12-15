@@ -184,9 +184,15 @@ def validate_int(value, field, min_value=None, max_value=None, default=None):
             return default
         raise ApiError(f"缺少参数: {field}", 400)
 
+    # bool is an int subclass and int(1.9) silently truncates; both are invalid
+    # for IDs, pagination, and virtual-currency amounts.
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ApiError(f"{field} 必须是整数", 400)
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?\d+", value.strip()):
+        raise ApiError(f"{field} 必须是整数", 400)
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ApiError(f"{field} 必须是整数", 400)
 
     if min_value is not None and parsed < min_value:

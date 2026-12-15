@@ -37,6 +37,7 @@ DEFAULT_CONFIG = {
     },
     "app": {
         "name": "FUCKCHAT",
+        "version": "3.0.0",
         "secret_key": "",
         "max_content_length": 16 * 1024 * 1024,
         "allowed_file_extensions": ["jpg", "jpeg", "png", "gif", "mp3", "wav"],

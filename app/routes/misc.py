@@ -27,6 +27,7 @@ from flask import Blueprint, current_app, g, request
 from .. import database as db
 from ..responses import ApiError, paginated, success
 from ..security import auth_required, rate_limit
+from ..services import chat_service
 from ..validators import (
     clean_text,
     require_fields,
@@ -273,7 +274,7 @@ def list_my_notifications():
 @auth_required
 def mark_notifications_read():
     """标记通知为已读。"""
-    data = request.get_json(silent=True) or {}
+    data = require_json(request.get_json(silent=True))
     notification_id = data.get("id") or data.get("notification_id")
 
     if notification_id:
@@ -366,7 +367,7 @@ def clear_messages():
             raise ApiError("chat_id 格式不正确", 400)
         chat_type = prefix
         try:
-            target_id = int(raw_id)
+            target_id = validate_int(raw_id, "target_id", min_value=1)
         except ValueError:
             raise ApiError("chat_id 格式不正确", 400)
     elif target_id is not None:
@@ -377,28 +378,12 @@ def clear_messages():
         raise ApiError("缺少参数 chat_id", 400)
 
     with db.transaction() as conn:
-        if chat_type == "user":
-            cur = conn.execute(
-                """
-                DELETE FROM messages
-                WHERE group_id IS NULL
-                  AND ((sender_id = ? AND receiver_id = ?)
-                    OR (sender_id = ? AND receiver_id = ?))
-                """,
-                (g.user_id, target_id, target_id, g.user_id),
-            )
-        else:
-            member = conn.execute(
-                "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
-                (target_id, g.user_id),
-            ).fetchone()
-            if not member:
-                raise ApiError("你不是该群成员", 403)
-            cur = conn.execute("DELETE FROM messages WHERE group_id = ?", (target_id,))
-        deleted = cur.rowcount
+        deleted = chat_service.clear_conversation(
+            conn, g.user_id, chat_type, target_id
+        )
 
     logger.info("用户 %s 清空会话 %s_%s (%s 条)", g.user_id, chat_type, target_id, deleted)
-    return success({"deleted": deleted}, message=f"已清空 {deleted} 条消息")
+    return success({"deleted": deleted}, message=f"仅为你清空了 {deleted} 条消息")
 
 
 @misc_bp.route("/messages/report", methods=["POST"])
@@ -411,15 +396,32 @@ def report_message():
     if message_id is None:
         raise ApiError("缺少参数 message_id", 400)
     message_id = validate_int(message_id, "message_id", min_value=1)
-    reason = clean_text(data.get("reason"), "举报原因", 200, allow_empty=True)
+    reason = clean_text(data.get("reason"), "举报原因", 200, allow_empty=False)
 
     row = db.query_one("SELECT * FROM messages WHERE id = ?", (message_id,))
     if not row:
         raise ApiError("消息不存在", 404)
-
-    _log_action("REPORT_MESSAGE", f"举报消息 {message_id}: {reason}")
+    _assert_message_visible(row)
+    with db.transaction() as conn:
+        pending = conn.execute(
+            "SELECT id FROM message_reports WHERE reporter_id = ? AND message_id = ? AND status = 'pending'",
+            (g.user_id, message_id),
+        ).fetchone()
+        if pending:
+            raise ApiError("你已举报过此消息，正在等待处理", 409)
+        report_id = conn.execute(
+            """INSERT INTO message_reports
+               (message_id, reporter_id, sender_id, message_type, message_content, reason)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (message_id, g.user_id, row["sender_id"], row["type"] or "text", row["content"], reason),
+        ).lastrowid
+        actor = conn.execute("SELECT nickname FROM users WHERE id = ?", (g.user_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO message_report_events(report_id, actor_id, actor_name, action, detail) VALUES (?, ?, ?, 'submitted', ?)",
+            (report_id, g.user_id, actor[0], reason),
+        )
     logger.info("用户 %s 举报消息 %s", g.user_id, message_id)
-    return success({"messageId": message_id}, message="举报已提交，我们会尽快处理")
+    return success({"messageId": message_id, "reportId": report_id}, message="举报已提交，我们会尽快处理")
 
 
 @misc_bp.route("/messages/forward", methods=["POST"])
@@ -437,44 +439,35 @@ def forward_message():
     if not source:
         raise ApiError("消息不存在", 404)
 
+    _assert_message_visible(source)
+    if source["type"] == "kunbi":
+        raise ApiError("红包消息不能转发", 400)
+
     receiver_id = data.get("receiver_id") or data.get("receiverId")
     group_id = data.get("group_id") or data.get("groupId")
-    if not receiver_id and not group_id:
+    if receiver_id is not None and group_id is not None:
+        raise ApiError("receiver_id 与 group_id 不能同时存在", 400)
+    if receiver_id is None and group_id is None:
         raise ApiError("必须指定接收者", 400)
 
     content = validate_message_content(source["content"])
     timestamp = datetime.now()
 
-    if receiver_id:
+    if receiver_id is not None:
         receiver_id = validate_int(receiver_id, "receiver_id", min_value=1)
-        if not db.query_one("SELECT id FROM users WHERE id = ?", (receiver_id,)):
-            raise ApiError("接收者不存在", 404)
-        new_id = db.execute(
-            "INSERT INTO messages (sender_id, receiver_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-            (g.user_id, receiver_id, source["type"] or "text", content, timestamp),
+        event = chat_service.create_private_message(
+            g.user_id, receiver_id, content, message_type=source["type"] or "text", created_at=timestamp
         )
-        _notify(
-            receiver_id,
-            "new_message",
-            {"id": new_id, "senderId": g.user_id, "content": content, "type": source["type"]},
-        )
+        new_id = event["id"]
+        _notify(receiver_id, "new_message", event)
+        _notify(g.user_id, "new_message", event)
     else:
         group_id = validate_int(group_id, "group_id", min_value=1)
-        member = db.query_one(
-            "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
-            (group_id, g.user_id),
+        event = chat_service.create_group_message(
+            g.user_id, group_id, content, message_type=source["type"] or "text", created_at=timestamp
         )
-        if not member:
-            raise ApiError("你不是该群成员", 403)
-        new_id = db.execute(
-            "INSERT INTO messages (sender_id, group_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-            (g.user_id, group_id, source["type"] or "text", content, timestamp),
-        )
-        _broadcast_room(
-            f"group_{group_id}",
-            "new_message",
-            {"id": new_id, "senderId": g.user_id, "groupId": group_id, "content": content},
-        )
+        new_id = event["id"]
+        _broadcast_room(f"group_{group_id}", "new_message", event)
 
     return success({"messageId": new_id}, message="转发成功", status_code=201)
 
@@ -504,8 +497,24 @@ def search_messages():
                     SELECT 1 FROM group_members gm
                     WHERE gm.group_id = m.group_id AND gm.user_id = ?))
           )
+          AND m.id > CASE WHEN m.group_id IS NULL THEN
+                COALESCE((SELECT last_message_id FROM conversation_clears c
+                    WHERE c.user_id = ? AND c.chat_type = 'user'
+                      AND c.target_id = CASE WHEN m.sender_id = ?
+                          THEN m.receiver_id ELSE m.sender_id END), 0)
+              ELSE COALESCE((SELECT last_message_id FROM conversation_clears c
+                    WHERE c.user_id = ? AND c.chat_type = 'group'
+                      AND c.target_id = m.group_id), 0) END
     """
-    params = [like, g.user_id, g.user_id, g.user_id]
+    params = [
+        like,
+        g.user_id,
+        g.user_id,
+        g.user_id,
+        g.user_id,
+        g.user_id,
+        g.user_id,
+    ]
 
     total = db.query_scalar(f"SELECT COUNT(*) {base}", params, 0)
     rows = db.query_all(
@@ -578,6 +587,27 @@ def create_folder():
 # ---------------------------------------------------------------------------
 # 内部工具
 # ---------------------------------------------------------------------------
+
+
+def _assert_message_visible(message):
+    """Use the same membership and personal-history boundary for message tools."""
+    if message.get("group_id") is not None:
+        chat_service.assert_group_member(message["group_id"], g.user_id)
+        kind, target = "group", message["group_id"]
+    else:
+        participants = {message["sender_id"], message["receiver_id"]}
+        if g.user_id not in participants:
+            raise ApiError("无权访问该消息", 403)
+        kind = "user"
+        target = message["receiver_id"] if message["sender_id"] == g.user_id else message["sender_id"]
+        if chat_service.is_blocked(g.user_id, target):
+            raise ApiError("无权访问该消息", 403)
+    boundary = db.query_scalar(
+        "SELECT last_message_id FROM conversation_clears WHERE user_id = ? AND chat_type = ? AND target_id = ?",
+        (g.user_id, kind, target), 0,
+    )
+    if message["id"] <= boundary:
+        raise ApiError("该消息已从你的会话记录中清空", 403)
 
 
 def _notify(user_id, event, payload):

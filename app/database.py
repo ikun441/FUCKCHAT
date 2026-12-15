@@ -34,6 +34,17 @@ def init_app(app, config):
     if directory:
         os.makedirs(directory, exist_ok=True)
 
+    # Keep startup, first-run setup, and the migration CLI on the same schema
+    # source. This is idempotent and only adds missing structures/columns.
+    from .schema import ensure_schema
+
+    schema_conn = sqlite3.connect(_db_path, timeout=_db_timeout)
+    try:
+        schema_conn.execute("PRAGMA foreign_keys = ON")
+        ensure_schema(schema_conn)
+    finally:
+        schema_conn.close()
+
     app.teardown_appcontext(close_connection)
     logger.info("数据库路径: %s", _db_path)
 
@@ -48,7 +59,7 @@ def connect():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute(f"PRAGMA busy_timeout = {max(1, int(_db_timeout * 1000))}")
     return conn
 
 

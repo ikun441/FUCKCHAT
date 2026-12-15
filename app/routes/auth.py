@@ -29,6 +29,7 @@ from ..security import (
     register_login_failure,
     verify_password,
 )
+from ..services import delete_user_data
 from ..validators import (
     PROFILE_TEXT_FIELDS,
     clean_text,
@@ -136,7 +137,8 @@ def login():
     max_attempts, lockout = login_guard(identifier)
 
     row = db.query_one("SELECT * FROM users WHERE username = ?", (username,))
-    if not row or not verify_password(password, row["password_hash"]):
+    if (not row or row["status"] == "banned"
+            or not verify_password(password, row["password_hash"])):
         register_login_failure(identifier, max_attempts, lockout)
         # 统一提示，不区分用户名不存在与密码错误
         raise ApiError("用户名或密码错误", 401)
@@ -149,7 +151,10 @@ def login():
         (datetime.now(), row["id"]),
     )
 
-    token = create_token(row["id"], row["username"], is_admin=bool(row["is_admin"]))
+    token = create_token(
+        row["id"], row["username"], is_admin=bool(row["is_admin"]),
+        token_type="access",
+    )
     logger.info("用户登录成功: %s", username)
 
     fresh = db.query_one("SELECT * FROM users WHERE id = ?", (row["id"],))
@@ -258,6 +263,84 @@ def update_profile():
     return success({"user": _serialize_user(row, include_private=True)}, message="个人资料更新成功")
 
 
+@auth_bp.route("/settings", methods=["GET"])
+@auth_required
+def get_settings():
+    """Return the current user's preferences, including defaults on first use."""
+    row = db.query_one(
+        """SELECT theme, notification_sound, message_preview, auto_download_files
+           FROM user_settings WHERE user_id = ?""",
+        (g.user_id,),
+    )
+    settings = {
+        "theme": row["theme"] if row else "light",
+        "notification_sound": bool(row["notification_sound"]) if row else True,
+        "message_preview": bool(row["message_preview"]) if row else True,
+        "auto_download_files": bool(row["auto_download_files"]) if row else True,
+    }
+    return success({"settings": settings}, message="设置获取成功")
+
+
+@auth_bp.route("/settings", methods=["PUT"])
+@auth_required
+def update_settings():
+    """Update the explicitly supplied user preference fields."""
+    data = require_json(request.get_json(silent=True))
+    updates = {}
+    if "theme" in data:
+        theme = data["theme"]
+        if not isinstance(theme, str) or theme not in ("light", "dark", "system"):
+            raise ApiError("theme 仅支持 light、dark 或 system", 400)
+        updates["theme"] = theme
+
+    for field in ("notification_sound", "message_preview", "auto_download_files"):
+        if field not in data:
+            continue
+        value = data[field]
+        if isinstance(value, bool):
+            updates[field] = int(value)
+        elif type(value) is int and value in (0, 1):
+            updates[field] = value
+        else:
+            raise ApiError(f"{field} 必须是布尔值", 400)
+
+    if not updates:
+        raise ApiError("没有有效的设置字段", 400)
+
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    existing = db.query_one("SELECT user_id FROM user_settings WHERE user_id = ?", (g.user_id,))
+    if existing:
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        db.execute(
+            f"UPDATE user_settings SET {assignments}, updated_at = ? WHERE user_id = ?",
+            list(updates.values()) + [now, g.user_id],
+        )
+    else:
+        values = {
+            "theme": "light",
+            "notification_sound": 1,
+            "message_preview": 1,
+            "auto_download_files": 1,
+        }
+        values.update(updates)
+        db.execute(
+            """INSERT INTO user_settings
+               (user_id, theme, notification_sound, message_preview, auto_download_files,
+                language, font_size, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'zh-CN', 'medium', ?)""",
+            (
+                g.user_id,
+                values["theme"],
+                values["notification_sound"],
+                values["message_preview"],
+                values["auto_download_files"],
+                now,
+            ),
+        )
+
+    return get_settings()
+
+
 @auth_bp.route("/password", methods=["POST"])
 @auth_required
 def update_password():
@@ -276,7 +359,7 @@ def update_password():
         raise ApiError("原密码错误", 401)
 
     db.execute(
-        "UPDATE users SET password_hash = ? WHERE id = ?",
+        "UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?",
         (hash_password(new_password), g.user_id),
     )
     logger.info("用户 %s 修改了密码", g.user_id)
@@ -286,9 +369,12 @@ def update_password():
 @auth_bp.route("/logout", methods=["POST"])
 @auth_required
 def logout():
-    """登出，状态置为离线。"""
-    db.execute("UPDATE users SET status = 'offline' WHERE id = ?", (g.user_id,))
-    _broadcast("user_offline", {"user_id": g.user_id})
+    """登出并关闭当前账号的实时连接。"""
+    db.execute(
+        "UPDATE users SET status = 'offline', session_version = session_version + 1 WHERE id = ?",
+        (g.user_id,),
+    )
+    _disconnect_user(g.user_id)
     logger.info("用户 %s 已登出", g.user_id)
     return success(message="已退出登录")
 
@@ -312,13 +398,8 @@ def delete_account():
         raise ApiError("密码错误", 401)
 
     with db.transaction() as conn:
-        conn.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (g.user_id, g.user_id))
-        conn.execute("DELETE FROM group_members WHERE user_id = ?", (g.user_id,))
-        conn.execute("DELETE FROM friends WHERE user_id = ? OR friend_id = ?", (g.user_id, g.user_id))
-        conn.execute("DELETE FROM friend_requests WHERE sender_id = ? OR receiver_id = ?", (g.user_id, g.user_id))
-        conn.execute("DELETE FROM blacklist WHERE user_id = ? OR blocked_user_id = ?", (g.user_id, g.user_id))
-        conn.execute("DELETE FROM kunbi_transactions WHERE user_id = ?", (g.user_id,))
-        conn.execute("DELETE FROM users WHERE id = ?", (g.user_id,))
+        delete_user_data(conn, g.user_id)
+    _disconnect_user(g.user_id)
 
     logger.info("用户 %s 已注销账号", g.user_id)
     return success(message="账号已注销")
@@ -366,7 +447,8 @@ def admin_login():
     row = db.query_one(
         "SELECT * FROM users WHERE username = ? AND is_admin = 1", (username,)
     )
-    if not row or not verify_password(password, row["password_hash"]):
+    if (not row or row["status"] == "banned"
+            or not verify_password(password, row["password_hash"])):
         register_login_failure(identifier, max_attempts, lockout)
         logger.warning("管理员登录失败: %s from %s", username, get_client_ip())
         raise ApiError("用户名或密码错误，或没有管理权限", 401)
@@ -379,7 +461,7 @@ def admin_login():
     )
     _log_system("ADMIN_LOGIN", f"管理员 {username} 登录后台", row["id"])
 
-    token = create_token(row["id"], row["username"], is_admin=True)
+    token = create_token(row["id"], row["username"], is_admin=True, token_type="admin")
     logger.info("管理员登录成功: %s", username)
 
     return success(
@@ -401,6 +483,16 @@ def _broadcast(event, payload):
         socketio.emit(event, payload)
     except Exception as exc:  # 广播失败不应影响主流程
         logging.getLogger("FUCKCHAT.auth").debug("广播 %s 失败: %s", event, exc)
+
+
+def _disconnect_user(user_id):
+    try:
+        from ..factory import socketio
+        from ..socket_events import disconnect_user
+
+        disconnect_user(user_id, socketio)
+    except Exception as exc:
+        logging.getLogger("FUCKCHAT.auth").debug("断开用户 %s 的实时连接失败: %s", user_id, exc)
 
 
 def _log_system(log_type, content, user_id=None):

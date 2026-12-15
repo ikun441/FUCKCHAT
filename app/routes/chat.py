@@ -18,6 +18,7 @@ from flask import Blueprint, current_app, g, request
 from .. import database as db
 from ..responses import ApiError, paginated, success
 from ..security import auth_required, rate_limit
+from ..services import chat_service
 from ..validators import (
     clean_text,
     require_fields,
@@ -31,7 +32,7 @@ logger = logging.getLogger("FUCKCHAT.chat")
 
 chat_bp = Blueprint("chat", __name__)
 
-ALLOWED_MESSAGE_TYPES = {"text", "emoji", "image", "voice", "file", "kunbi", "system"}
+ALLOWED_MESSAGE_TYPES = {"text", "emoji", "image", "voice", "file", "kunbi"}
 
 
 def _serialize_message(row):
@@ -51,26 +52,26 @@ def _serialize_message(row):
 
 def _is_blocked(user_a, user_b):
     """检查双方是否存在黑名单关系。"""
-    row = db.query_one(
-        """
-        SELECT id FROM blacklist
-        WHERE (user_id = ? AND blocked_user_id = ?)
-           OR (user_id = ? AND blocked_user_id = ?)
-        """,
-        (user_a, user_b, user_b, user_a),
-    )
-    return row is not None
+    return chat_service.is_blocked(user_a, user_b)
 
 
 def _assert_group_member(group_id, user_id):
     """确认用户是群成员，否则拒绝。"""
+    return chat_service.assert_group_member(group_id, user_id)
+
+
+def _assert_group_admin(group_id, user_id):
+    """确认用户有群管理权限。"""
+    group = db.query_one("SELECT id, creator_id FROM groups WHERE id = ?", (group_id,))
+    if not group:
+        raise ApiError("群组不存在", 404)
     member = db.query_one(
-        "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
+        "SELECT role FROM group_members WHERE group_id = ? AND user_id = ?",
         (group_id, user_id),
     )
-    if not member:
-        raise ApiError("你不是该群成员", 403)
-    return member
+    if not member or (member["role"] != "admin" and group["creator_id"] != user_id):
+        raise ApiError("只有群管理员可以管理成员", 403)
+    return group
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +261,128 @@ def get_group_members(group_id):
     return success({"members": members}, message="获取成功")
 
 
+@chat_bp.route("/groups/<int:group_id>/members", methods=["POST"])
+@auth_required
+@rate_limit("group_member_add", max_requests=30, window=60)
+def add_group_member(group_id):
+    """Add an active user to a group; only current group admins may invite."""
+    data = require_json(request.get_json(silent=True))
+    require_fields(data, ["user_id"])
+    target_id = validate_int(data["user_id"], "user_id", min_value=1)
+    _assert_group_admin(group_id, g.user_id)
+    if target_id == g.user_id:
+        raise ApiError("你已经是群成员", 409)
+
+    with db.transaction() as conn:
+        target = conn.execute("SELECT id, status FROM users WHERE id = ?", (target_id,)).fetchone()
+        if not target or target["status"] == "banned":
+            raise ApiError("用户不存在或已停用", 404)
+        if conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, target_id),
+        ).fetchone():
+            raise ApiError("该用户已经是群成员", 409)
+        max_members = current_app.config["FUCKCHAT_CONFIG"].section("group").get(
+            "max_member_count", 100
+        )
+        count = conn.execute(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ?", (group_id,)
+        ).fetchone()[0]
+        if count >= max_members:
+            raise ApiError(f"群成员已达上限 {max_members} 人", 409)
+        conn.execute(
+            "INSERT INTO group_members(group_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
+            (group_id, target_id, datetime.now()),
+        )
+        actor = conn.execute("SELECT nickname FROM users WHERE id = ?", (g.user_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO system_logs(type, content, user_id, created_at) VALUES ('GROUP', ?, ?, ?)",
+            (f"{actor[0]} 将用户 {target_id} 加入群组 {group_id}", g.user_id, datetime.now()),
+        )
+
+    _broadcast_to_room(f"group_{group_id}", "group_members_updated", {"groupId": group_id})
+    return success({"groupId": group_id, "userId": target_id}, message="成员已加入群聊", status_code=201)
+
+
+@chat_bp.route("/groups/<int:group_id>/members/<int:member_id>", methods=["DELETE"])
+@auth_required
+@rate_limit("group_member_remove", max_requests=30, window=60)
+def remove_group_member(group_id, member_id):
+    """Remove a regular member from a group; admins and the owner are protected."""
+    group = _assert_group_admin(group_id, g.user_id)
+    if member_id == g.user_id:
+        raise ApiError("请使用退出群聊操作", 400)
+    with db.transaction() as conn:
+        target = conn.execute(
+            "SELECT role FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, member_id),
+        ).fetchone()
+        if not target:
+            raise ApiError("群成员不存在", 404)
+        if member_id == group["creator_id"] or target["role"] == "admin":
+            raise ApiError("不能移除群主或其他管理员", 403)
+        conn.execute(
+            "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, member_id),
+        )
+        actor = conn.execute("SELECT nickname FROM users WHERE id = ?", (g.user_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO system_logs(type, content, user_id, created_at) VALUES ('GROUP', ?, ?, ?)",
+            (f"{actor[0]} 将用户 {member_id} 移出群组 {group_id}", g.user_id, datetime.now()),
+        )
+
+    try:
+        from ..factory import socketio
+        from ..socket_events import remove_user_from_room
+
+        remove_user_from_room(member_id, f"group_{group_id}", socketio)
+        socketio.emit("group_members_updated", {"groupId": group_id}, room=f"group_{group_id}")
+        socketio.emit("group_list_updated", {"groupId": group_id}, room=f"user_{member_id}")
+    except Exception as exc:
+        logger.debug("广播群成员变更失败: %s", exc)
+    return success({"groupId": group_id, "userId": member_id}, message="已移除该群成员")
+
+
+@chat_bp.route("/groups/<int:group_id>/leave", methods=["POST"])
+@auth_required
+def leave_group(group_id):
+    """Allow a regular member to leave a group while retaining group history."""
+    group = db.query_one(
+        "SELECT id, creator_id FROM groups WHERE id = ?", (group_id,)
+    )
+    if not group:
+        raise ApiError("群组不存在", 404)
+    member = db.query_one(
+        "SELECT role FROM group_members WHERE group_id = ? AND user_id = ?",
+        (group_id, g.user_id),
+    )
+    if not member:
+        raise ApiError("你不是该群成员", 403)
+    if g.user_id == group["creator_id"] or member["role"] == "admin":
+        raise ApiError("群主或管理员不能直接退出，请先移交群管理", 403)
+
+    with db.transaction() as conn:
+        conn.execute(
+            "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, g.user_id),
+        )
+        actor = conn.execute("SELECT nickname FROM users WHERE id = ?", (g.user_id,)).fetchone()
+        conn.execute(
+            "INSERT INTO system_logs(type, content, user_id, created_at) VALUES ('GROUP', ?, ?, ?)",
+            (f"{actor[0]} 退出群组 {group_id}", g.user_id, datetime.now()),
+        )
+    try:
+        from ..factory import socketio
+        from ..socket_events import remove_user_from_room
+
+        remove_user_from_room(g.user_id, f"group_{group_id}", socketio)
+        socketio.emit("group_members_updated", {"groupId": group_id}, room=f"group_{group_id}")
+        socketio.emit("group_list_updated", {"groupId": group_id}, room=f"user_{g.user_id}")
+    except Exception as exc:
+        logger.debug("广播群成员退出失败: %s", exc)
+    return success({"groupId": group_id}, message="已退出群聊")
+
+
 @chat_bp.route("/groups/<int:group_id>/join", methods=["POST"])
 @auth_required
 def join_group(group_id):
@@ -335,8 +458,12 @@ def get_messages():
             WHERE m.group_id IS NULL
               AND ((m.sender_id = ? AND m.receiver_id = ?)
                 OR (m.sender_id = ? AND m.receiver_id = ?))
+              AND m.id > COALESCE((
+                    SELECT last_message_id FROM conversation_clears
+                    WHERE user_id = ? AND chat_type = 'user' AND target_id = ?
+              ), 0)
         """
-        params = [g.user_id, target, target, g.user_id]
+        params = [g.user_id, target, target, g.user_id, g.user_id, target]
 
         if before:
             sql += " AND m.created_at < ?"
@@ -351,8 +478,12 @@ def get_messages():
             FROM messages m
             JOIN users u ON m.sender_id = u.id
             WHERE m.group_id = ?
+              AND m.id > COALESCE((
+                    SELECT last_message_id FROM conversation_clears
+                    WHERE user_id = ? AND chat_type = 'group' AND target_id = ?
+              ), 0)
         """
-        params = [target]
+        params = [target, g.user_id, target]
         if before:
             sql += " AND m.created_at < ?"
             params.append(before)
@@ -394,43 +525,18 @@ def send_message():
 
     if receiver_id:
         receiver_id = validate_int(receiver_id, "receiver_id", min_value=1)
-        if receiver_id == g.user_id:
-            raise ApiError("不能给自己发消息", 400)
-        if not db.query_one("SELECT id FROM users WHERE id = ?", (receiver_id,)):
-            raise ApiError("接收者不存在", 404)
-        if _is_blocked(g.user_id, receiver_id):
-            raise ApiError("对方已将你拉黑或你已拉黑对方", 403)
-
-        message_id = db.execute(
-            "INSERT INTO messages (sender_id, receiver_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-            (g.user_id, receiver_id, msg_type, content, timestamp),
+        event = chat_service.create_private_message(
+            g.user_id, receiver_id, content, message_type=msg_type, created_at=timestamp
         )
-        event = {
-            "id": message_id,
-            "senderId": g.user_id,
-            "receiverId": receiver_id,
-            "type": msg_type,
-            "content": content,
-            "createdAt": timestamp.isoformat(),
-        }
+        message_id = event["id"]
         _broadcast_to_user(receiver_id, "new_message", event)
         _broadcast_to_user(g.user_id, "new_message", event)
     else:
         group_id = validate_int(group_id, "group_id", min_value=1)
-        _assert_group_member(group_id, g.user_id)
-
-        message_id = db.execute(
-            "INSERT INTO messages (sender_id, group_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-            (g.user_id, group_id, msg_type, content, timestamp),
+        event = chat_service.create_group_message(
+            g.user_id, group_id, content, message_type=msg_type, created_at=timestamp
         )
-        event = {
-            "id": message_id,
-            "senderId": g.user_id,
-            "groupId": group_id,
-            "type": msg_type,
-            "content": content,
-            "createdAt": timestamp.isoformat(),
-        }
+        message_id = event["id"]
         _broadcast_to_room(f"group_{group_id}", "new_message", event)
 
     return success({"messageId": message_id}, message="发送成功", status_code=201)
@@ -476,21 +582,15 @@ def recall_message(message_id):
 @chat_bp.route("/conversations/<int:target_id>/messages", methods=["DELETE"])
 @auth_required
 def clear_conversation(target_id):
-    """清空与某用户的聊天记录（补齐缺失接口）。"""
+    """仅为当前用户隐藏与某用户的历史消息。"""
+    target_id = validate_int(target_id, "target_id", min_value=1)
     with db.transaction() as conn:
-        cur = conn.execute(
-            """
-            DELETE FROM messages
-            WHERE group_id IS NULL
-              AND ((sender_id = ? AND receiver_id = ?)
-                OR (sender_id = ? AND receiver_id = ?))
-            """,
-            (g.user_id, target_id, target_id, g.user_id),
+        deleted = chat_service.clear_conversation(
+            conn, g.user_id, "user", target_id
         )
-        deleted = cur.rowcount
 
-    logger.info("用户 %s 清空与 %s 的聊天记录 (%s 条)", g.user_id, target_id, deleted)
-    return success({"deleted": deleted}, message="聊天记录已清空")
+    logger.info("用户 %s 隐藏与 %s 的聊天记录 (%s 条)", g.user_id, target_id, deleted)
+    return success({"deleted": deleted}, message="仅为你清空了聊天记录")
 
 
 # ---------------------------------------------------------------------------
@@ -531,9 +631,13 @@ def get_history():
             WHERE m.group_id IS NULL
               AND ((m.sender_id = ? AND m.receiver_id = ?)
                 OR (m.sender_id = ? AND m.receiver_id = ?))
+              AND m.id > COALESCE((
+                    SELECT last_message_id FROM conversation_clears
+                    WHERE user_id = ? AND chat_type = 'user' AND target_id = ?
+              ), 0)
             ORDER BY m.created_at DESC LIMIT ?
             """,
-            (g.user_id, target, target, g.user_id, limit),
+            (g.user_id, target, target, g.user_id, g.user_id, target, limit),
         )
     else:
         _assert_group_member(target, g.user_id)
@@ -544,9 +648,13 @@ def get_history():
             FROM messages m
             JOIN users u ON m.sender_id = u.id
             WHERE m.group_id = ?
+              AND m.id > COALESCE((
+                    SELECT last_message_id FROM conversation_clears
+                    WHERE user_id = ? AND chat_type = 'group' AND target_id = ?
+              ), 0)
             ORDER BY m.created_at DESC LIMIT ?
             """,
-            (target, limit),
+            (target, g.user_id, target, limit),
         )
 
     return success(

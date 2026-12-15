@@ -29,7 +29,7 @@ server:
 # 应用配置
 app:
   name: FUCKCHAT
-  version: "2.0.0"
+  version: "3.0.0"
   secret_key: ""       # 留空则自动生成到 .secret_key；也可用 FUCKCHAT_SECRET_KEY 环境变量
   max_content_length: 16777216   # 上传大小限制 (16MB)
   token_ttl_hours: 24            # 普通用户令牌有效期

@@ -1,0 +1,282 @@
+.conversation-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.conversation-settings-card,
+.conversation-members,
+.conversation-clear-confirm {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fbfcfa;
+}
+.conversation-settings-identity {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.conversation-settings-identity > div {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+.conversation-settings-identity strong,
+.conversation-setting-copy strong,
+.conversation-member strong {
+  color: var(--ink);
+  font-size: 11px;
+}
+.conversation-settings-identity small,
+.conversation-setting-copy small,
+.conversation-member small {
+  color: var(--muted);
+  font-size: 9px;
+}
+.conversation-settings-identity .icon-button {
+  flex: 0 0 auto;
+}
+.conversation-settings-meta {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #edf0eb;
+  color: var(--muted);
+  font-size: 9px;
+}
+.conversation-settings-meta code {
+  color: #68756b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.conversation-setting-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: #fff;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+}
+.conversation-setting-row:hover {
+  border-color: #cbd9c9;
+  background: #fcfdfb;
+}
+.conversation-setting-row:active { transform: scale(.99); }
+.conversation-setting-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 11px;
+  background: #f0f5ee;
+  color: #66856a;
+}
+.conversation-setting-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+.preference-switch {
+  display: flex;
+  width: 34px;
+  height: 20px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 2px;
+  border-radius: 99px;
+  background: #dfe5dc;
+  transition: background 180ms ease;
+}
+.preference-switch i {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 4px #1f2d201f;
+  transition: transform 180ms cubic-bezier(.2,.8,.2,1);
+}
+.preference-switch.on { background: var(--green); }
+.preference-switch.on i { transform: translateX(14px); }
+.conversation-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 650;
+}
+.conversation-section-title > span { display: flex; align-items: center; gap: 7px; }
+.conversation-section-title small { color: var(--muted); font-size: 9px; font-weight: 400; }
+.conversation-member-list {
+  display: flex;
+  max-height: 205px;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+.conversation-member {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 9px;
+  padding: 6px 2px;
+}
+.conversation-member > span:not(.avatar) {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+.conversation-member > span strong,
+.conversation-member > span small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-member em {
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: #edf3eb;
+  color: #627d64;
+  font-size: 8px;
+  font-style: normal;
+}
+.conversation-members-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 3px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.conversation-member-action,
+.conversation-member-confirm button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid #ead8d3;
+  border-radius: 8px;
+  background: #fff9f7;
+  color: #a35d50;
+  font-size: 9px;
+  cursor: pointer;
+}
+.conversation-member-action:hover,
+.conversation-member-confirm button:hover:not(:disabled) {
+  border-color: #d9b7ae;
+  background: #fff3ef;
+}
+.conversation-member-action:disabled,
+.conversation-member-confirm button:disabled { cursor: wait; opacity: .6; }
+.conversation-member-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.conversation-member-confirm > small { color: #986c62; }
+.conversation-member-confirm button:last-child {
+  border-color: #e4e9e1;
+  background: #f7f9f6;
+  color: #68756b;
+}
+.conversation-member-add {
+  display: grid;
+  gap: 7px;
+  margin-top: 10px;
+  padding-top: 11px;
+  border-top: 1px solid #edf0eb;
+}
+.conversation-member-add > label { color: #657166; font-size: 9px; font-weight: 600; }
+.conversation-member-add > div { display: flex; gap: 7px; }
+.conversation-member-add select {
+  min-width: 0;
+  flex: 1;
+  padding: 8px 9px;
+  border: 1px solid #e2e8e0;
+  border-radius: 9px;
+  background: #fff;
+  color: #46554a;
+  font-size: 10px;
+}
+.conversation-member-add > div > button,
+.conversation-leave-confirm button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid #dce7da;
+  border-radius: 9px;
+  background: #eef5ec;
+  color: #476d4f;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.conversation-member-add > div > button:hover:not(:disabled) { background: #e4efe1; }
+.conversation-member-add > div > button:disabled,
+.conversation-leave-confirm button:disabled { cursor: wait; opacity: .55; }
+.conversation-member-add > small { color: #929b92; font-size: 9px; }
+.conversation-leave-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  align-self: flex-start;
+  margin-top: 9px;
+  padding: 7px 9px;
+  border: 1px solid #efd9d4;
+  border-radius: 9px;
+  background: #fff9f7;
+  color: #a35d50;
+  font-size: 9px;
+  cursor: pointer;
+}
+.conversation-leave-button:hover { background: #fff2ef; }
+.conversation-leave-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+  padding: 9px;
+  border: 1px solid #efd9d4;
+  border-radius: 10px;
+  background: #fff9f7;
+}
+.conversation-leave-confirm > span { flex: 1 1 100%; color: #805950; font-size: 9px; line-height: 1.5; }
+.conversation-leave-confirm button {
+  min-height: 29px;
+  padding: 0 8px;
+  border-color: #ead5d0;
+  background: white;
+  color: #9a5147;
+  font-size: 9px;
+}
+.conversation-leave-confirm button:last-child { border-color: #e4e9e1; color: #68756b; }
+.conversation-clear-confirm { border-color: #f0d5d1; background: #fffaf9; }
+.conversation-clear-confirm > strong { color: #853f37; font-size: 11px; }
+.conversation-clear-confirm p { margin: 6px 0 12px; color: var(--muted); font-size: 9px; line-height: 1.6; }
+.conversation-clear-confirm > div { display: flex; justify-content: flex-end; gap: 7px; }
+.conversation-setting-row.destructive .conversation-setting-icon { background: #fff1ee; color: #aa5b50; }
+.conversation-setting-row.destructive:hover { border-color: #efcfca; background: #fffaf9; }
+.conversation-clear-confirm .button.danger { background: #a34e43; color: white; }
+.conversation-clear-confirm .button.subtle { background: #f1f3ef; color: #566256; }
+@media (prefers-reduced-motion: reduce) {
+  .conversation-setting-row, .preference-switch, .preference-switch i { transition-duration: .01ms; }
+}

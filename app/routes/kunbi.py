@@ -26,6 +26,7 @@ from flask import Blueprint, current_app, g, request
 from .. import database as db
 from ..responses import ApiError, paginated, success
 from ..security import auth_required, rate_limit
+from ..services import chat_service
 from ..validators import (
     clean_text,
     require_fields,
@@ -191,12 +192,9 @@ def transfer_kunbi():
             raise ApiError("坤币余额不足", 400, code="INSUFFICIENT_BALANCE")
 
         _credit(conn, to_user_id, amount)
-        # 转出与转入各记一条，便于双方各自查流水
+        # A transfer is one shared ledger record, visible to both participants.
         _add_transaction(
             conn, g.user_id, amount, note or "转账", STATUS_SENT, receiver_id=to_user_id
-        )
-        _add_transaction(
-            conn, g.user_id, amount, note or "来自转账", STATUS_RECEIVED, receiver_id=g.user_id
         )
 
     logger.info("转账: %s -> %s, 金额 %s", g.user_id, to_user_id, amount)
@@ -233,6 +231,7 @@ def send_redpacket():
 
     if not db.query_one("SELECT id FROM users WHERE id = ?", (receiver_id,)):
         raise ApiError("接收者不存在", 404)
+    chat_service.assert_can_message(g.user_id, receiver_id)
 
     with db.transaction() as conn:
         if _debit(conn, g.user_id, amount) == 0:
@@ -246,6 +245,12 @@ def send_redpacket():
             STATUS_PENDING,
             receiver_id=receiver_id,
             packet_count=1,
+        )
+        # A single-recipient packet has one unclaimed child share, just like
+        # a group packet; the grab path therefore stays atomic and identical.
+        _add_transaction(
+            conn, g.user_id, amount, "待领取", STATUS_PENDING,
+            parent_id=transaction_id, packet_count=1,
         )
 
     logger.info("红包: %s -> %s, 金额 %s", g.user_id, receiver_id, amount)
@@ -352,32 +357,48 @@ def grab_redpacket(transaction_id):
         3. 再原子抢占一个 receiver_id IS NULL 的份额，并把 receiver_id
            一并写成本用户，杜绝同一份额被两人拿到
     """
-    redpacket = db.query_one(
-        "SELECT * FROM kunbi_transactions WHERE id = ? AND parent_id IS NULL",
-        (transaction_id,),
-    )
-    if not redpacket:
-        raise ApiError("红包不存在", 404)
-
-    if redpacket["sender_id"] == g.user_id:
-        raise ApiError("不能领取自己发的红包", 403)
-
-    group_id = redpacket.get("group_id")
-    if group_id:
-        member = db.query_one(
-            "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
-            (group_id, g.user_id),
-        )
-        if not member:
-            raise ApiError("你不是该群成员", 403)
-
-    packet_count = int(redpacket.get("packet_count") or 1)
     amount = 0
 
     conn = db.get_connection()
     try:
         # BEGIN IMMEDIATE：立即获取写锁，保证「查重 + 抢占」整体互斥
         conn.execute("BEGIN IMMEDIATE")
+
+        # Read and authorize the parent after acquiring the write lock. This
+        # keeps the packet state and recipient restriction in the same atomic
+        # operation as claiming a child share.
+        redpacket = conn.execute(
+            "SELECT * FROM kunbi_transactions WHERE id = ? AND parent_id IS NULL",
+            (transaction_id,),
+        ).fetchone()
+        if not redpacket:
+            conn.rollback()
+            raise ApiError("红包不存在", 404)
+        if redpacket["sender_id"] == g.user_id:
+            conn.rollback()
+            raise ApiError("不能领取自己发的红包", 403)
+        if redpacket["status"] not in (STATUS_PENDING, STATUS_PARTIAL):
+            conn.rollback()
+            raise ApiError("红包已被领完", 400, code="REDPACKET_EMPTY")
+
+        receiver_id = redpacket["receiver_id"]
+        group_id = redpacket["group_id"]
+        if receiver_id is not None and receiver_id != g.user_id:
+            conn.rollback()
+            raise ApiError("该红包仅限指定接收者领取", 403)
+        if group_id is not None:
+            member = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, g.user_id),
+            ).fetchone()
+            if not member:
+                conn.rollback()
+                raise ApiError("你不是该群成员", 403)
+        elif receiver_id is None:
+            conn.rollback()
+            raise ApiError("红包没有有效的领取范围", 400)
+
+        packet_count = int(redpacket["packet_count"] or 1)
 
         # 事务内复查：该用户是否已领取（修复并发下重复领取）
         existing = conn.execute(
@@ -441,6 +462,7 @@ def grab_redpacket(transaction_id):
 
         conn.commit()
     except ApiError:
+        conn.rollback()
         raise
     except Exception:
         conn.rollback()
@@ -456,13 +478,30 @@ def grab_redpacket(transaction_id):
 @kunbi_bp.route("/redpacket/<int:transaction_id>", methods=["GET"])
 @auth_required
 def get_redpacket_info(transaction_id):
-    """查看红包状态与领取记录。"""
+    """仅向发件人、指定接收者或群成员展示红包领取详情。"""
     redpacket = db.query_one(
         "SELECT * FROM kunbi_transactions WHERE id = ? AND parent_id IS NULL",
         (transaction_id,),
     )
     if not redpacket:
         raise ApiError("红包不存在", 404)
+
+    is_sender = redpacket["sender_id"] == g.user_id
+    if not is_sender:
+        receiver_id = redpacket.get("receiver_id")
+        group_id = redpacket.get("group_id")
+        if receiver_id is not None:
+            if receiver_id != g.user_id:
+                raise ApiError("无权查看该红包", 403)
+        elif group_id is not None:
+            member = db.query_one(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, g.user_id),
+            )
+            if not member:
+                raise ApiError("你不是该群成员", 403)
+        else:
+            raise ApiError("无权查看该红包", 403)
 
     grabs = db.query_all(
         """

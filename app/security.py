@@ -59,7 +59,7 @@ def _secret_key():
     return current_app.config["SECRET_KEY"]
 
 
-def create_token(user_id, username, is_admin=False, ttl_hours=None):
+def create_token(user_id, username, is_admin=False, ttl_hours=None, token_type=None):
     """签发 JWT，包含类型声明以防令牌混用。"""
     conf = current_app.config.get("FUCKCHAT_CONFIG")
     ttl = ttl_hours
@@ -70,11 +70,15 @@ def create_token(user_id, username, is_admin=False, ttl_hours=None):
             ttl = conf.section("app").get("token_ttl_hours", 24)
 
     now = datetime.now(timezone.utc)
+    session_version = db.query_scalar(
+        "SELECT session_version FROM users WHERE id = ?", (int(user_id),), 0
+    )
     payload = {
         "user_id": int(user_id),
         "username": username,
         "is_admin": bool(is_admin),
-        "type": "admin" if is_admin else "access",
+        "type": token_type or ("admin" if is_admin else "access"),
+        "session_version": int(session_version or 0),
         "iat": int(now.timestamp()),
         "exp": now + timedelta(hours=ttl),
     }
@@ -120,16 +124,20 @@ def auth_required(func):
     @wraps(func)
     def decorated(*args, **kwargs):
         payload = decode_token(extract_token())
+        if payload.get("type", "access") not in ("access", "admin"):
+            raise ApiError("认证令牌类型不正确", 401)
         user_id = payload.get("user_id")
-        if not user_id:
+        if type(user_id) is not int or user_id < 1:
             raise ApiError("无效的认证令牌", 401)
 
         # 校验用户仍然存在且未被禁用
         row = db.query_one(
-            "SELECT id, username, is_admin, status FROM users WHERE id = ?", (user_id,)
+            "SELECT id, username, is_admin, status, session_version FROM users WHERE id = ?", (user_id,)
         )
-        if not row:
-            raise ApiError("用户不存在或已被删除", 401)
+        if not row or row["status"] == "banned":
+            raise ApiError("用户不存在或账号已停用", 401)
+        if payload.get("session_version") != row["session_version"]:
+            raise ApiError("登录状态已失效，请重新登录", 401)
 
         g.user_id = row["id"]
         g.username = row["username"]
@@ -145,15 +153,20 @@ def admin_required(func):
     @wraps(func)
     def decorated(*args, **kwargs):
         payload = decode_token(extract_token())
+        token_type = payload.get("type", "admin")
+        if token_type not in ("access", "admin"):
+            raise ApiError("认证令牌类型不正确", 401)
         user_id = payload.get("user_id")
-        if not user_id:
+        if type(user_id) is not int or user_id < 1:
             raise ApiError("无效的认证令牌", 401)
 
         row = db.query_one(
-            "SELECT id, username, is_admin FROM users WHERE id = ?", (user_id,)
+            "SELECT id, username, is_admin, status, session_version FROM users WHERE id = ?", (user_id,)
         )
-        if not row:
-            raise ApiError("用户不存在或已被删除", 401)
+        if not row or row["status"] == "banned":
+            raise ApiError("用户不存在或账号已停用", 401)
+        if payload.get("session_version") != row["session_version"]:
+            raise ApiError("登录状态已失效，请重新登录", 401)
         # 服务端权威判定，令牌里的 is_admin 仅作参考
         if not row["is_admin"]:
             logger.warning("用户 %s 尝试访问管理员接口", row["username"])

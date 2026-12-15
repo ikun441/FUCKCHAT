@@ -21,6 +21,7 @@ from flask import Blueprint, current_app, g, request
 from .. import database as db
 from ..responses import ApiError, paginated, success
 from ..security import admin_required
+from ..services import delete_user_data
 from ..validators import (
     clean_text,
     require_fields,
@@ -43,6 +44,16 @@ def _log_admin(action, detail):
         )
     except Exception as exc:
         logger.debug("写管理员日志失败: %s", exc)
+
+
+def _disconnect_user(user_id):
+    try:
+        from ..factory import socketio
+        from ..socket_events import disconnect_user
+
+        disconnect_user(user_id, socketio)
+    except Exception as exc:
+        logger.debug("断开用户 %s 的实时连接失败: %s", user_id, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -197,9 +208,14 @@ def update_user(user_id):
     allowed = {"nickname", "kunbi", "status", "is_admin"}
     safe = [k for k in updates if k in allowed]
     assignments = ", ".join(f"{k} = ?" for k in safe)
+    role_changed = "is_admin" in updates and bool(target["is_admin"]) != bool(updates["is_admin"])
+    if updates.get("status") == "banned" or role_changed:
+        assignments += ", session_version = session_version + 1"
     values = [updates[k] for k in safe] + [user_id]
 
     db.execute(f"UPDATE users SET {assignments} WHERE id = ?", values)
+    if updates.get("status") == "banned":
+        _disconnect_user(user_id)
     _log_admin("UPDATE_USER", f"更新用户 {user_id}: {safe}")
 
     return success({"userId": user_id, "updated": safe}, message="用户更新成功")
@@ -219,14 +235,8 @@ def delete_user(user_id):
         raise ApiError("不能删除自己", 403)
 
     with db.transaction() as conn:
-        conn.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
-        conn.execute("DELETE FROM group_members WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM kunbi_transactions WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
-        conn.execute("DELETE FROM blacklist WHERE user_id = ? OR blocked_user_id = ?", (user_id, user_id))
-        conn.execute("DELETE FROM friend_requests WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
-        conn.execute("DELETE FROM friends WHERE user_id = ? OR friend_id = ?", (user_id, user_id))
-        conn.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        delete_user_data(conn, user_id)
+    _disconnect_user(user_id)
 
     _log_admin("DELETE_USER", f"删除用户 {target['username']} (id={user_id})")
     logger.info("管理员 %s 删除用户 %s", g.user_id, user_id)
@@ -284,6 +294,21 @@ def delete_group(group_id):
         raise ApiError("群组不存在", 404)
 
     with db.transaction() as conn:
+        has_ledger_records = conn.execute(
+            "SELECT 1 FROM kunbi_transactions WHERE group_id = ? LIMIT 1",
+            (group_id,),
+        ).fetchone()
+        if has_ledger_records:
+            raise ApiError(
+                "该群组存在坤币或红包流水，无法删除。请保留群组以维护账本记录。",
+                409,
+                code="GROUP_HAS_KUNBI_HISTORY",
+            )
+        conn.execute("DELETE FROM group_announcements WHERE group_id = ?", (group_id,))
+        conn.execute(
+            "DELETE FROM conversation_clears WHERE chat_type = 'group' AND target_id = ?",
+            (group_id,),
+        )
         conn.execute("DELETE FROM group_members WHERE group_id = ?", (group_id,))
         conn.execute("DELETE FROM messages WHERE group_id = ?", (group_id,))
         conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
@@ -412,47 +437,96 @@ def get_group_chats():
 @admin_bp.route("/reported-messages", methods=["GET"])
 @admin_required
 def get_reported_messages():
-    """
-    被举报消息列表（补齐缺失接口）。
-
-    数据来源：user_logs 中 action='REPORT_MESSAGE' 的记录。
-    """
+    """Paginated reports with immutable message snapshots and review status."""
     page, page_size = validate_pagination(request.args)
     offset = (page - 1) * page_size
-
-    total = db.query_scalar(
-        "SELECT COUNT(*) FROM user_logs WHERE action = 'REPORT_MESSAGE'", (), 0
-    )
+    status = request.args.get("status", "").strip()
+    allowed_statuses = {"pending", "resolved", "dismissed"}
+    if status and status not in allowed_statuses:
+        raise ApiError("举报状态不合法", 400)
+    where = "WHERE r.status = ?" if status else ""
+    params = (status,) if status else ()
+    total = db.query_scalar(f"SELECT COUNT(*) FROM message_reports r {where}", params, 0)
     rows = db.query_all(
-        """
-        SELECT l.id, l.user_id, l.action, l.created_at, u.nickname, u.username
-        FROM user_logs l
-        LEFT JOIN users u ON u.id = l.user_id
-        WHERE l.action = 'REPORT_MESSAGE'
-        ORDER BY l.created_at DESC
+        f"""
+        SELECT r.id, r.message_id, r.reporter_id, r.sender_id, r.message_type,
+               r.message_content, r.reason, r.status, r.review_note, r.reviewed_by,
+               r.created_at, r.reviewed_at,
+               reporter.nickname AS reporter_nickname, reporter.username AS reporter_username,
+               reviewer.nickname AS reviewer_nickname
+        FROM message_reports r
+        LEFT JOIN users reporter ON reporter.id = r.reporter_id
+        LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
+        {where}
+        ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC, r.id DESC
         LIMIT ? OFFSET ?
         """,
-        (page_size, offset),
+        params + (page_size, offset),
     )
     items = [
         {
             "id": row["id"],
-            "reporterId": row["user_id"],
-            "reporterNickname": row["nickname"],
-            "reporterUsername": row["username"],
+            "messageId": row["message_id"],
+            "reporterId": row["reporter_id"],
+            "reporterNickname": row["reporter_nickname"] or row["reporter_username"] or "已注销用户",
+            "reporterUsername": row["reporter_username"] or "",
+            "senderId": row["sender_id"],
+            "messageType": row["message_type"],
+            "messageContent": row["message_content"],
+            "reason": row["reason"],
+            "status": row["status"],
+            "reviewNote": row["review_note"],
+            "reviewedBy": row["reviewed_by"],
+            "reviewerNickname": row["reviewer_nickname"],
             "createdAt": row["created_at"],
-            # admin.js 举报表格读取的字段名
-            "reporter_name": row["nickname"] or row["username"] or "未知用户",
-            "reason": "用户举报",
-            "message_content": "",
-            "status": "pending",
-            "created_at": row["created_at"],
+            "reviewedAt": row["reviewed_at"],
         }
         for row in rows
     ]
     return paginated(
-        items, total, page, page_size,
-        message="获取成功", reportedMessages=items, reports=items,
+        items, total, page, page_size, message="获取成功",
+        reportedMessages=items, reports=items,
+    )
+
+
+@admin_bp.route("/reported-messages/<int:report_id>/review", methods=["POST"])
+@admin_required
+def review_reported_message(report_id):
+    """Resolve or dismiss a pending message report, retaining an audit event."""
+    data = require_json(request.get_json(silent=True))
+    status = data.get("status")
+    if status not in ("resolved", "dismissed"):
+        raise ApiError("处理结果必须是 resolved 或 dismissed", 400)
+    note = clean_text(data.get("note"), "处理备注", 300, allow_empty=True)
+    now = datetime.now()
+
+    with db.transaction() as conn:
+        report = conn.execute(
+            "SELECT id, status FROM message_reports WHERE id = ?", (report_id,)
+        ).fetchone()
+        if not report:
+            raise ApiError("举报记录不存在", 404)
+        if report["status"] != "pending":
+            raise ApiError("该举报已处理", 409)
+        actor = conn.execute("SELECT nickname FROM users WHERE id = ?", (g.user_id,)).fetchone()
+        actor_name = actor[0] if actor else "管理员"
+        conn.execute(
+            "UPDATE message_reports SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
+            (status, note, g.user_id, now, report_id),
+        )
+        conn.execute(
+            "INSERT INTO message_report_events(report_id, actor_id, actor_name, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (report_id, g.user_id, actor_name, status, note, now),
+        )
+        conn.execute(
+            "INSERT INTO system_logs(type, content, user_id, created_at) VALUES ('REPORT_REVIEW', ?, ?, ?)",
+            (f"处理举报 #{report_id}：{'标记为已处理' if status == 'resolved' else '驳回'}" + (f"；备注：{note}" if note else ""), g.user_id, now),
+        )
+
+    logger.info("管理员 %s %s 举报 %s", g.user_id, status, report_id)
+    return success(
+        {"id": report_id, "status": status, "reviewNote": note, "reviewedAt": now.isoformat()},
+        message="举报处理完成",
     )
 
 

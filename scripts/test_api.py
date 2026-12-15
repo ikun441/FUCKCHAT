@@ -16,6 +16,7 @@ import json
 import random
 import time
 import sys
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -88,7 +89,7 @@ def main():
     check("GET /api/health 返回 200", status == 200, f"status={status}")
     check("健康检查返回 success", isinstance(body, dict) and body.get("success") is True)
 
-    for path in ["/", "/login", "/chat", "/about", "/profile", "/mail", "/register"]:
+    for path in ["/", "/login", "/chat", "/about", "/profile", "/mail", "/tasks", "/register"]:
         status, _ = request("GET", path)
         check(f"页面 {path} 可访问", status == 200, f"status={status}")
 
@@ -102,10 +103,14 @@ def main():
     # ------------------------------------------------------------------
     status, body = request("POST", "/api/auth/login", body={"username": "admin", "password": "admin123"})
     admin_token = body.get("data", {}).get("token") if isinstance(body, dict) else None
+    admin_id = body.get("data", {}).get("user", {}).get("id") if isinstance(body, dict) else None
     check("管理员登录成功", status == 200 and admin_token, f"status={status}")
+    status, body = request("GET", "/api/kunbi/balance", token=admin_token)
+    check("管理员通过普通登录令牌访问用户 API", status == 200, f"status={status} body={body}")
 
     status, body = request("POST", "/api/auth/login", body={"username": "user", "password": "user123"})
     user_token = body.get("data", {}).get("token") if isinstance(body, dict) else None
+    user_id = body.get("data", {}).get("user", {}).get("id") if isinstance(body, dict) else None
     check("普通用户登录成功", status == 200 and user_token, f"status={status}")
 
     # 无 token
@@ -175,6 +180,7 @@ def main():
         body={"username": "testuser01", "password": "Test12345", "nickname": "测试用户01"},
     )
     check("合法注册成功（201 或 409 已存在）", status in (201, 409), f"status={status}")
+    test_user_id = body.get("data", {}).get("user", {}).get("id") if isinstance(body, dict) else None
 
     # 修复 S-4: 超长昵称
     status, body = request(
@@ -255,6 +261,217 @@ def main():
     # 普通用户不得访问这些管理接口
     status, _ = request("GET", "/api/admin/database/info", token=user_token)
     check("普通用户访问数据库接口被拒（403）", status == 403, f"status={status}")
+
+    # ------------------------------------------------------------------
+    section("5.1 任务流与个人设置")
+    # ------------------------------------------------------------------
+    status, body = request("GET", "/api/tasks", token=user_token)
+    task_data = body.get("data", {}) if isinstance(body, dict) else {}
+    check(
+        "任务列表返回任务和可选用户",
+        status == 200 and isinstance(task_data.get("tasks"), list)
+        and isinstance(task_data.get("users"), list),
+        f"status={status} body={body}",
+    )
+
+    status, _ = request(
+        "POST", "/api/tasks", token=user_token,
+        body={"title": "权限测试任务", "assignee_ids": [user_id]},
+    )
+    check("普通用户不能创建任务", status == 403, f"status={status}")
+
+    status, body = request(
+        "POST", "/api/tasks", token=admin_token,
+        body={"title": "API 流程回归", "description": "验证任务审核生命周期", "assignee_ids": [user_id]},
+    )
+    task = body.get("data", {}).get("task", {}) if isinstance(body, dict) else {}
+    task_id = task.get("id")
+    check("管理员可以创建并分配任务", status == 201 and task_id, f"status={status} body={body}")
+    if task_id:
+        check(
+            "任务创建快照包含负责人",
+            any(person.get("id") == user_id for person in task.get("assignees", [])),
+            f"task={task}",
+        )
+        status, _ = request(
+            "POST", f"/api/tasks/{task_id}/submit", token=user_token,
+            body={"description": "伪造附件测试", "attachments": [
+                {"url": "/uploads/files/forged.txt", "filename": "forged.txt"}
+            ]},
+        )
+        check("任务拒绝未在当前用户上传记录中的附件", status == 403, f"status={status}")
+
+        status, body = request(
+            "POST", f"/api/tasks/{task_id}/submit", token=user_token,
+            body={"description": "已完成首页和登录页的视觉重构。"},
+        )
+        submitted = body.get("data", {}).get("task", {}) if isinstance(body, dict) else {}
+        check("用户可提交共同成果进入待审核", status == 201 and submitted.get("status") == "in_review", f"status={status} body={body}")
+
+        status, _ = request("POST", f"/api/tasks/{task_id}/approve", token=user_token, body={})
+        check("普通用户不能审批任务", status == 403, f"status={status}")
+
+        status, body = request(
+            "POST", f"/api/tasks/{task_id}/return", token=admin_token,
+            body={"reason": "请补充移动端验证说明。"},
+        )
+        returned = body.get("data", {}).get("task", {}) if isinstance(body, dict) else {}
+        check("管理员可打回并附原因", status == 200 and returned.get("status") == "in_progress", f"status={status} body={body}")
+
+        status, body = request(
+            "POST", f"/api/tasks/{task_id}/submit", token=user_token,
+            body={"description": "补充完成窄屏布局和交互验证。"},
+        )
+        check("打回后可再次提交", status == 201, f"status={status} body={body}")
+        status, body = request("POST", f"/api/tasks/{task_id}/approve", token=admin_token, body={})
+        approved = body.get("data", {}).get("task", {}) if isinstance(body, dict) else {}
+        check("管理员审批后任务完成", status == 200 and approved.get("status") == "completed", f"status={status} body={body}")
+        status, detail = request("GET", f"/api/tasks/{task_id}", token=user_token)
+        events = detail.get("data", {}).get("events", []) if isinstance(detail, dict) else []
+        actions = [event.get("action") for event in events]
+        check(
+            "任务详情保留按序不可变审计事件",
+            status == 200 and actions == ["created", "submitted", "returned", "submitted", "approved"],
+            f"actions={actions}",
+        )
+        status, _ = request(
+            "POST", f"/api/tasks/{task_id}/submit", token=user_token,
+            body={"description": "不应允许重复提交"},
+        )
+        check("已完成任务不能再次提交", status == 409, f"status={status}")
+
+    status, body = request("GET", "/api/auth/settings", token=user_token)
+    settings = body.get("data", {}).get("settings", {}) if isinstance(body, dict) else {}
+    check("个人设置返回默认值", status == 200 and settings.get("theme") in ("light", "dark", "system"), f"body={body}")
+    status, _ = request(
+        "PUT", "/api/auth/settings", token=user_token,
+        body={"theme": "dark", "notification_sound": False},
+    )
+    status2, body2 = request("GET", "/api/auth/settings", token=user_token)
+    settings2 = body2.get("data", {}).get("settings", {}) if isinstance(body2, dict) else {}
+    check(
+        "个人设置支持部分更新并持久化",
+        status == 200 and status2 == 200 and settings2.get("theme") == "dark"
+        and settings2.get("notification_sound") is False,
+        f"status={status}/{status2} settings={settings2}",
+    )
+    status, _ = request(
+        "PUT", "/api/auth/settings", token=user_token, body={"theme": "rainbow"}
+    )
+    check("个人设置拒绝未知主题", status == 400, f"status={status}")
+
+    # ------------------------------------------------------------------
+    section("5.2 消息工具、举报审核与群设置")
+    # ------------------------------------------------------------------
+    status, body = request(
+        "POST", "/api/chat/messages", token=admin_token,
+        body={"receiver_id": user_id, "content": "audit-search-forward-20261215"},
+    )
+    source_message_id = body.get("data", {}).get("messageId") if isinstance(body, dict) else None
+    check("发送消息为搜索、转发与举报准备数据", status == 201 and source_message_id, f"status={status} body={body}")
+    if source_message_id:
+        status, body = request(
+            "GET", "/api/messages/search?keyword=audit-search-forward-20261215", token=user_token
+        )
+        matches = body.get("data", {}).get("items", []) if isinstance(body, dict) else []
+        check("用户可搜索自己参与的消息", status == 200 and any(item.get("id") == source_message_id for item in matches), f"status={status} body={body}")
+
+        status, body = request(
+            "POST", "/api/messages/report", token=user_token,
+            body={"message_id": source_message_id, "reason": "验证消息举报和管理员审核。"},
+        )
+        report_id = body.get("data", {}).get("reportId") if isinstance(body, dict) else None
+        check("举报会保存消息快照并返回举报编号", status == 200 and report_id, f"status={status} body={body}")
+        status, _ = request(
+            "POST", "/api/messages/report", token=user_token,
+            body={"message_id": source_message_id, "reason": "重复举报"},
+        )
+        check("同一待处理举报不能重复提交", status == 409, f"status={status}")
+        status, body = request("GET", "/api/admin/reported-messages", token=admin_token)
+        reports = body.get("data", {}).get("reports", []) if isinstance(body, dict) else []
+        report = next((item for item in reports if item.get("id") == report_id), {})
+        check("管理员可以查看举报原因与被举报消息快照", status == 200 and report.get("messageContent") == "audit-search-forward-20261215" and report.get("reason") == "验证消息举报和管理员审核。", f"status={status} report={report}")
+        status, _ = request("GET", "/api/admin/reported-messages", token=user_token)
+        check("普通用户不能查看举报管理列表", status == 403, f"status={status}")
+        status, body = request(
+            "POST", f"/api/admin/reported-messages/{report_id}/review", token=admin_token,
+            body={"status": "resolved", "note": "回归审核完成"},
+        )
+        check("管理员可以将举报标记为已处理", status == 200 and body.get("data", {}).get("status") == "resolved", f"status={status} body={body}")
+        status, _ = request(
+            "POST", f"/api/admin/reported-messages/{report_id}/review", token=admin_token,
+            body={"status": "dismissed", "note": "不应重复处理"},
+        )
+        check("已处理举报不能重复改变状态", status == 409, f"status={status}")
+
+        status, body = request("GET", "/api/chat/groups", token=user_token)
+        groups = body.get("data", {}).get("groups", []) if isinstance(body, dict) else []
+        group_id = groups[0].get("id") if groups else None
+        if group_id:
+            status, body = request(
+                "POST", "/api/messages/forward", token=user_token,
+                body={"message_id": source_message_id, "group_id": group_id},
+            )
+            check("用户可以把可见消息转发到所在群聊", status == 201, f"status={status} body={body}")
+
+        status, body = request(
+            "POST", "/api/upload/voice", token=user_token,
+            raw_body=(
+                b"--codexVoiceBoundary\r\n"
+                b'Content-Disposition: form-data; name="file"; filename="voice-regression.webm"\r\n'
+                b"Content-Type: audio/webm\r\n\r\n"
+                b"\x1aE\xdf\xa3voice-test\r\n"
+                b"--codexVoiceBoundary--\r\n"
+            ),
+            content_type="multipart/form-data; boundary=codexVoiceBoundary",
+        )
+        voice = body.get("data", {}) if isinstance(body, dict) else {}
+        check("语音上传接口接受浏览器录音格式", status == 201 and voice.get("url", "").startswith("/uploads/voice/"), f"status={status} body={body}")
+        if voice.get("filename"):
+            try:
+                (Path(__file__).resolve().parents[1] / "uploads" / "voice" / voice["filename"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    status, body = request(
+        "POST", "/api/chat/groups", token=admin_token,
+        body={"name": "设置回归群", "description": "验证成员管理"},
+    )
+    settings_group_id = body.get("data", {}).get("groupId") if isinstance(body, dict) else None
+    check("管理员可创建会话设置回归群", status == 201 and settings_group_id, f"status={status} body={body}")
+    if settings_group_id:
+        if not test_user_id:
+            status, users_body = request("GET", "/api/admin/users?keyword=testuser01", token=admin_token)
+            users = users_body.get("data", {}).get("users", []) if isinstance(users_body, dict) else []
+            test_user_id = users[0].get("id") if users else None
+        status, _ = request(
+            "POST", f"/api/chat/groups/{settings_group_id}/members", token=user_token,
+            body={"user_id": user_id},
+        )
+        check("非群管理员不能添加成员", status == 403, f"status={status}")
+        if test_user_id:
+            status, _ = request(
+                "POST", f"/api/chat/groups/{settings_group_id}/members", token=admin_token,
+                body={"user_id": test_user_id},
+            )
+            check("群管理员可以添加成员", status == 201, f"status={status}")
+            status, _ = request(
+                "DELETE", f"/api/chat/groups/{settings_group_id}/members/{test_user_id}", token=admin_token,
+            )
+            check("群管理员可以移除普通成员", status == 200, f"status={status}")
+        status, _ = request(
+            "POST", f"/api/chat/groups/{settings_group_id}/members", token=admin_token,
+            body={"user_id": user_id},
+        )
+        check("管理员可以邀请普通用户", status == 201, f"status={status}")
+        status, _ = request(
+            "POST", f"/api/chat/groups/{settings_group_id}/leave", token=user_token, body={},
+        )
+        check("普通成员可以退出群聊", status == 200, f"status={status}")
+        status, _ = request(
+            "GET", f"/api/chat/groups/{settings_group_id}/members", token=user_token,
+        )
+        check("退出后不能继续查看群成员", status == 403, f"status={status}")
 
     user_endpoints = [
         ("POST", "/api/messages/recall", {"message_id": 999999}),
@@ -349,6 +566,24 @@ def main():
         status, body = request("GET", "/api/kunbi/balance", token=fresh_token)
         balance = body.get("data", {}).get("balance") if isinstance(body, dict) else None
         check("转账后余额正确扣减为 50", balance == 50, f"balance={balance}")
+
+        # 指定接收者红包的领取与详情权限。使用已存在的 user/admin/transfer_user，
+        # 避免为了权限覆盖再创建账号。
+        status, packet = request(
+            "POST", "/api/kunbi/redpacket/send", token=admin_token,
+            body={"receiver_id": user_id, "amount": 17, "message": "权限回归"},
+        )
+        packet_id = packet.get("data", {}).get("transactionId") if isinstance(packet, dict) else None
+        check("指定接收者红包创建成功", status == 201 and packet_id, f"status={status} body={packet}")
+        if packet_id:
+            status, _ = request("POST", f"/api/kunbi/redpacket/grab/{packet_id}", token=fresh_token)
+            check("第三方领取指定红包被拒（403）", status == 403, f"status={status}")
+            status, _ = request("GET", f"/api/kunbi/redpacket/{packet_id}", token=fresh_token)
+            check("第三方查看指定红包领取详情被拒（403）", status == 403, f"status={status}")
+            status, info = request("GET", f"/api/kunbi/redpacket/{packet_id}", token=user_token)
+            check("指定接收者可查看红包详情", status == 200, f"status={status} body={info}")
+            status, grabbed = request("POST", f"/api/kunbi/redpacket/grab/{packet_id}", token=user_token)
+            check("指定接收者领取红包成功", status == 200, f"status={status} body={grabbed}")
     else:
         check("正常转账成功", False, f"注册失败 status={status}")
 

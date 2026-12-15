@@ -71,6 +71,7 @@ def build_app(config):
     from .routes.files import files_bp
     from .routes.kunbi import kunbi_bp
     from .routes.misc import misc_bp
+    from .routes.tasks import tasks_bp
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(admin_bp, url_prefix="/api/admin")
@@ -78,6 +79,7 @@ def build_app(config):
     app.register_blueprint(kunbi_bp, url_prefix="/api/kunbi")
     app.register_blueprint(files_bp, url_prefix="/api/upload")
     app.register_blueprint(misc_bp, url_prefix="/api")
+    app.register_blueprint(tasks_bp, url_prefix="/api")
 
     # --- 静态资源路由（兼容前端既有路径） ---
     @app.route("/js/<path:filename>")
@@ -113,40 +115,42 @@ def build_app(config):
             {
                 "status": "ok",
                 "name": config["app"].get("name", "FUCKCHAT"),
-                "version": config["app"].get("version", "2.0.0"),
+                "version": config["app"].get("version", "3.0.0"),
             },
             message="服务正常",
         )
 
     # --- 页面路由 ---
-    # 修复：模板实际位于 templates/html/<name>.html 与 templates/html/admin/<name>.html
+    # 生产构建的 React 应用与 API 同源，直接由 Flask 提供；未构建时保留旧模板作为兼容界面。
+    frontend_dist = base_dir / "frontend" / "dist"
+
+    @app.route("/assets/<path:filename>")
+    def serve_frontend_assets(filename):
+        return send_from_directory(str(frontend_dist / "assets"), filename)
+
+    @app.route("/mark.svg")
+    def serve_frontend_mark():
+        return send_from_directory(str(frontend_dist), "mark.svg")
+
     page_defs = {
         "/": "index.html",
         "/login": "login.html",
         "/register": "register.html",
         "/chat": "chat.html",
+        "/wallet": "chat.html",
+        "/tasks": "chat.html",
         "/about": "about.html",
         "/profile": "profile.html",
         "/mail": "mail.html",
+        "/admin": "admin/admin_login.html",
+        "/admin/dashboard": "admin/admin_dashboard.html",
     }
     for rule, template in page_defs.items():
         app.add_url_rule(
             rule,
-            endpoint=f"page_{template.replace('.', '_')}",
-            view_func=_make_page_view(template),
+            endpoint=f"page_{rule.strip('/').replace('/', '_') or 'home'}",
+            view_func=_make_frontend_view(frontend_dist, template),
         )
-
-    # 管理后台页面（修复原先的 TemplateNotFound 500）
-    app.add_url_rule(
-        "/admin",
-        endpoint="page_admin_login",
-        view_func=_make_page_view("admin/admin_login.html"),
-    )
-    app.add_url_rule(
-        "/admin/dashboard",
-        endpoint="page_admin_dashboard",
-        view_func=_make_page_view("admin/admin_dashboard.html"),
-    )
 
     # --- SocketIO 事件 ---
     from .socket_events import register_socket_events
@@ -182,6 +186,20 @@ def _make_page_view(template_name):
             )
 
     view.__name__ = f"view_{template_name.replace('/', '_').replace('.', '_')}"
+    return view
+
+
+def _make_frontend_view(frontend_dist, fallback_template):
+    """Serve the built single-page app, retaining legacy templates before a build."""
+
+    legacy_view = _make_page_view(fallback_template)
+
+    def view():
+        if (frontend_dist / "index.html").is_file():
+            return send_from_directory(str(frontend_dist), "index.html")
+        return legacy_view()
+
+    view.__name__ = f"frontend_{fallback_template.replace('/', '_').replace('.', '_')}"
     return view
 
 

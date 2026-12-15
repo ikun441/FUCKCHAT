@@ -1,378 +1,333 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-"""
-FUCKCHAT - WebSocket 事件处理
-
-重构要点：
-- 断线清理不再依赖 request.user_id（Flask 中该属性在断线回调不可靠），
-  改为维护 sid -> user_id 内存映射，修复用户永久停留在 online 的问题
-- 每个事件都做参数校验与异常兜底，单个事件出错不影响连接
-- 消息落库统一走 database 层
-"""
+"""Authenticated Socket.IO transport for the shared application services."""
 
 import logging
+import threading
 from datetime import datetime
 
 from flask import request
-from flask_socketio import emit, join_room, leave_room
+from flask_socketio import disconnect, emit, join_room, leave_room
 
 from . import database as db
+from .responses import ApiError
+from .security import decode_token, extract_token, limiter
+from .services import chat_service
 
 logger = logging.getLogger("FUCKCHAT.socket")
 
-# sid -> user_id 映射
-_sid_to_user = {}
-# user_id -> set(sid) 支持多设备登录
+# Per-socket identity is always derived from a verified token at connect time.
+# Client events never select which identity this socket represents.
+_sid_to_session = {}
 _user_sids = {}
-_lock = __import__("threading").Lock()
+_lock = threading.Lock()
+
+
+def _session_user():
+    with _lock:
+        session = _sid_to_session.get(request.sid)
+    if not session:
+        raise ApiError("请先登录", 401)
+    if session["expires_at"] <= datetime.now().timestamp():
+        raise ApiError("认证令牌已过期", 401)
+    user = chat_service.assert_active_user(session["user_id"])
+    if user["session_version"] != session["session_version"]:
+        raise ApiError("登录状态已失效，请重新登录", 401)
+    return session["user_id"]
+
+
+def _guard(callback):
+    """Apply consistent authentication/error handling to each client event."""
+    def guarded(*args, **kwargs):
+        try:
+            user_id = _session_user()
+            exceeded, retry_after = limiter.check_rate(
+                f"socket:{user_id}", 60, 180
+            )
+            if exceeded:
+                raise ApiError("操作过于频繁，请稍后再试", 429)
+            return callback(user_id, *args, **kwargs)
+        except ApiError as exc:
+            emit("error", {"message": exc.message, "code": exc.code})
+            if exc.status_code == 401:
+                disconnect()
+            return {"success": False, "message": exc.message}
+        except Exception:
+            logger.exception("处理实时事件失败")
+            emit("error", {"message": "操作失败，请稍后重试"})
+            return {"success": False, "message": "操作失败"}
+
+    return guarded
+
+
+def _positive_id(value, name):
+    if isinstance(value, bool):
+        raise ApiError(f"{name} 格式不正确", 400)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(f"{name} 格式不正确", 400)
+    if parsed < 1 or str(parsed) != str(value).strip():
+        raise ApiError(f"{name} 格式不正确", 400)
+    return parsed
+
+
+def _room_target(room):
+    if not isinstance(room, str) or len(room) > 64:
+        raise ApiError("房间格式不正确", 400)
+    prefix, _, raw_id = room.partition("_")
+    if prefix not in ("user", "group"):
+        raise ApiError("房间格式不正确", 400)
+    return prefix, _positive_id(raw_id, "room")
+
+
+def _legacy_payload(message):
+    """Keep the old Socket.IO field aliases while using one canonical record."""
+    return {
+        **message,
+        "sender": message["senderId"],
+        "sender_id": message["senderId"],
+        "receiver": message.get("receiverId"),
+        "receiver_id": message.get("receiverId"),
+        "group_id": message.get("groupId"),
+        "message": message["content"],
+        "timestamp": message["createdAt"],
+        "created_at": message["createdAt"],
+    }
+
+
+def _forget_sid(sid, user_id):
+    with _lock:
+        _sid_to_session.pop(sid, None)
+        sids = _user_sids.get(user_id)
+        if sids:
+            sids.discard(sid)
+            if not sids:
+                _user_sids.pop(user_id, None)
+
+
+def remove_user_from_room(user_id, room, socketio):
+    """Remove every active session for a user from a private chat room."""
+    with _lock:
+        sids = list(_user_sids.get(user_id, set()))
+    for sid in sids:
+        try:
+            socketio.server.manager.leave_room(sid, "/", room)
+        except Exception as exc:
+            logger.debug("从房间 %s 移除用户 %s 的实时连接失败: %s", room, user_id, exc)
+
+
+def disconnect_user(user_id, socketio):
+    """Invalidate existing realtime sessions after a ban or deletion."""
+    with _lock:
+        sids = list(_user_sids.get(user_id, set()))
+    socketio.emit("session_expired", {"message": "账号状态已变更，请重新登录"}, room=f"user_{user_id}")
+    if not sids:
+        db.execute("UPDATE users SET status = 'offline' WHERE id = ? AND status != 'banned'", (user_id,))
+        socketio.emit("user_offline", {"user_id": user_id, "status": "offline"})
+    for sid in sids:
+        socketio.server.disconnect(sid)
 
 
 def register_socket_events(socketio):
-    """注册所有 WebSocket 事件。"""
-
     @socketio.on("connect")
-    def handle_connect():
-        logger.info("客户端连接: %s", request.sid)
-        emit("connect_response", {"status": "connected", "sid": request.sid})
+    def handle_connect(auth=None):
+        sid = request.sid
+        user_id = None
+        try:
+            token = auth.get("token") if isinstance(auth, dict) else None
+            if not token:
+                token = extract_token()
+            payload = decode_token(token)
+            user_id = payload.get("user_id")
+            if (
+                type(user_id) is not int
+                or user_id < 1
+                or payload.get("type", "access") not in ("access", "admin")
+            ):
+                return False
+            session_version = payload.get("session_version")
+            if type(session_version) is not int:
+                return False
+            with _lock:
+                first_connection = not _user_sids.get(user_id)
+                _sid_to_session[sid] = {
+                    "user_id": user_id,
+                    "session_version": session_version,
+                    "expires_at": payload["exp"],
+                }
+                _user_sids.setdefault(user_id, set()).add(sid)
+            with db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT status, session_version FROM users WHERE id = ?", (user_id,)
+                ).fetchone()
+                if (
+                    not row
+                    or row["status"] == "banned"
+                    or row["session_version"] != session_version
+                ):
+                    _forget_sid(sid, user_id)
+                    return False
+                conn.execute(
+                    "UPDATE users SET status = 'online' WHERE id = ?", (user_id,)
+                )
+            join_room(f"user_{user_id}")
+            emit("connect_response", {"status": "connected", "sid": sid, "userId": user_id})
+            if first_connection:
+                socketio.emit("user_online", {"user_id": user_id, "status": "online"})
+            return True
+        except (ApiError, KeyError, TypeError, ValueError):
+            if user_id is not None:
+                _forget_sid(sid, user_id)
+            return False
+        except Exception:
+            if user_id is not None:
+                _forget_sid(sid, user_id)
+            logger.exception("Socket.IO 握手认证失败")
+            return False
 
     @socketio.on("disconnect")
-    def handle_disconnect():
-        """断线时清理在线状态，使用映射表而非 request 属性。"""
-        sid = request.sid
+    def handle_disconnect(reason=None):
         with _lock:
-            user_id = _sid_to_user.pop(sid, None)
-            if user_id is not None:
-                sids = _user_sids.get(user_id, set())
-                sids.discard(sid)
-                if not sids:
-                    _user_sids.pop(user_id, None)
-                still_online = bool(_user_sids.get(user_id))
-
-        if user_id is None:
-            logger.info("未认证客户端断开: %s", sid)
-            return
-
-        if not still_online:
-            try:
-                db.execute("UPDATE users SET status = 'offline' WHERE id = ?", (user_id,))
-                socketio.emit("user_offline", {"user_id": user_id})
-                logger.info("用户 %s 已离线（所有连接断开）", user_id)
-            except Exception as exc:
-                logger.error("更新离线状态失败: %s", exc)
+            session = _sid_to_session.pop(request.sid, None)
+            if not session:
+                return
+            user_id = session["user_id"]
+            sids = _user_sids.get(user_id, set())
+            sids.discard(request.sid)
+            if sids:
+                return
+            _user_sids.pop(user_id, None)
+        # A disconnect must not turn a banned account back into an active one.
+        db.execute(
+            "UPDATE users SET status = 'offline' WHERE id = ? AND status != 'banned'",
+            (user_id,),
+        )
+        socketio.emit("user_offline", {"user_id": user_id, "status": "offline"})
 
     @socketio.on("user_status")
-    def handle_user_status(data):
-        """更新并广播用户在线状态，同时建立 sid 映射。"""
+    @_guard
+    def handle_user_status(user_id, data):
         if not isinstance(data, dict):
-            return
-        user_id = data.get("user_id")
+            raise ApiError("参数格式不正确", 400)
+        payload_id = data.get("user_id", user_id)
+        if _positive_id(payload_id, "user_id") != user_id:
+            raise ApiError("只能更新自己的状态", 403)
         status = data.get("status", "online")
-        if not user_id:
-            return
         if status not in ("online", "offline", "away"):
-            return
-
-        try:
-            user_id = int(user_id)
-        except (TypeError, ValueError):
-            return
-
-        sid = request.sid
-        with _lock:
-            _sid_to_user[sid] = user_id
-            _user_sids.setdefault(user_id, set()).add(sid)
-
-        # 确保用户加入自己的私有房间，用于定向推送
-        join_room(f"user_{user_id}")
-
-        try:
-            db.execute("UPDATE users SET status = ? WHERE id = ?", (status, user_id))
-            event = "user_online" if status == "online" else "user_offline"
-            socketio.emit(event, {"user_id": user_id, "status": status})
-            logger.info("用户 %s 状态更新为 %s", user_id, status)
-        except Exception as exc:
-            logger.error("更新用户状态失败: %s", exc)
+            raise ApiError("状态不合法", 400)
+        if status == "offline":
+            disconnect()
+            return {"success": True}
+        db.execute("UPDATE users SET status = ? WHERE id = ? AND status != 'banned'", (status, user_id))
+        socketio.emit("user_online" if status == "online" else "user_offline", {"user_id": user_id, "status": status})
+        return {"success": True}
 
     @socketio.on("request_all_statuses")
-    def handle_status_request():
-        """下发所有在线用户状态。"""
-        try:
-            rows = db.query_all(
-                "SELECT id, username, nickname, status FROM users WHERE status = 'online'"
-            )
-            for row in rows:
-                emit(
-                    "user_online",
-                    {
-                        "user_id": row["id"],
-                        "username": row["username"],
-                        "nickname": row["nickname"],
-                        "status": "online",
-                    },
-                )
-        except Exception as exc:
-            logger.error("获取所有用户状态失败: %s", exc)
+    @_guard
+    def handle_status_request(user_id):
+        rows = db.query_all(
+            """SELECT id, username, nickname, status FROM users
+               WHERE status = 'online' AND NOT EXISTS (
+                   SELECT 1 FROM blacklist b WHERE
+                   (b.user_id = ? AND b.blocked_user_id = users.id)
+                   OR (b.blocked_user_id = ? AND b.user_id = users.id))""",
+            (user_id, user_id),
+        )
+        for row in rows:
+            emit("user_online", {"user_id": row["id"], "username": row["username"], "nickname": row["nickname"], "status": "online"})
 
     @socketio.on("broadcast_user_update")
-    def handle_user_update(data):
-        """广播用户资料更新，仅允许广播自己的信息。"""
+    @_guard
+    def handle_user_update(user_id, data):
         if not isinstance(data, dict):
-            return
-        sid = request.sid
-        with _lock:
-            user_id = _sid_to_user.get(sid)
-
-        if user_id is None:
-            return
-
-        payload_id = data.get("user_id")
-        try:
-            if payload_id is not None and int(payload_id) != user_id:
-                logger.warning("用户 %s 试图广播他人资料更新", user_id)
-                return
-        except (TypeError, ValueError):
-            return
-
-        # 只透传安全的展示字段
-        safe = {
-            k: v
-            for k, v in data.items()
-            if k in ("user_id", "nickname", "avatar", "signature", "gender", "location", "status")
-        }
-        safe["user_id"] = user_id
-        socketio.emit("user_update", safe)
-        logger.info("广播用户 %s 资料更新", user_id)
+            raise ApiError("参数格式不正确", 400)
+        if _positive_id(data.get("user_id", user_id), "user_id") != user_id:
+            raise ApiError("只能更新自己的资料", 403)
+        # Broadcast persisted public fields, not arbitrary client assertions.
+        row = db.query_one("SELECT nickname, avatar, signature, gender, location, status FROM users WHERE id = ?", (user_id,))
+        socketio.emit("user_update", {"user_id": user_id, **row})
 
     @socketio.on("join")
-    def handle_join(data):
-        """加入房间，带权限校验。"""
+    @_guard
+    def handle_join(user_id, data):
         if not isinstance(data, dict):
-            return
+            raise ApiError("参数格式不正确", 400)
         room = data.get("room")
-        if not room or not isinstance(room, str) or len(room) > 64:
-            return
-
-        with _lock:
-            user_id = _sid_to_user.get(request.sid)
-
-        # 私有房间只能加入自己的
-        if room.startswith("user_"):
-            if user_id is None or room != f"user_{user_id}":
-                logger.warning("拒绝 %s 加入房间 %s", user_id, room)
-                return
-        # 群组房间需校验成员身份
-        elif room.startswith("group_"):
-            try:
-                group_id = int(room.split("_", 1)[1])
-            except (ValueError, IndexError):
-                return
-            if user_id is None:
-                return
-            member = db.query_one(
-                "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
-                (group_id, user_id),
-            )
-            if not member:
-                logger.warning("用户 %s 不是群 %s 成员，拒绝加入", user_id, group_id)
-                return
+        prefix, target = _room_target(room)
+        if prefix == "user":
+            if target != user_id:
+                raise ApiError("无法加入该房间", 403)
         else:
-            return
-
+            chat_service.assert_group_member(target, user_id)
         join_room(room)
-        logger.info("用户 %s 加入房间 %s", user_id, room)
+        return {"success": True, "room": room}
 
     @socketio.on("leave")
-    def handle_leave(data):
+    @_guard
+    def handle_leave(user_id, data):
         if not isinstance(data, dict):
-            return
+            raise ApiError("参数格式不正确", 400)
         room = data.get("room")
-        if not room:
-            return
+        prefix, target = _room_target(room)
+        if prefix == "user":
+            # Keep the authenticated personal room for notifications and DMs.
+            if target != user_id:
+                raise ApiError("无法离开该房间", 403)
+            return {"success": True}
         leave_room(room)
+        return {"success": True}
 
     @socketio.on("message")
-    def handle_message(data):
-        """
-        房间消息。
-
-        安全说明：sender 一律取服务端会话中的 user_id，
-        不信任客户端传入的 sender 字段（原先直接透传给房间内所有人）。
-        """
+    @_guard
+    def handle_message(user_id, data):
         if not isinstance(data, dict):
-            return
-
-        with _lock:
-            user_id = _sid_to_user.get(request.sid)
-        if user_id is None:
-            emit("error", {"message": "未认证，请先发送 user_status"})
-            return
-
-        room = data.get("room")
-        content = data.get("message")
-        message_type = data.get("type", "text")
-
-        if not room or not isinstance(content, str) or not content.strip():
-            return
-
-        conf_max = 1000
-        if len(content) > conf_max:
-            emit("error", {"message": "消息过长"})
-            return
-        if message_type not in ("text", "emoji", "image", "voice", "file"):
-            message_type = "text"
-
-        timestamp = datetime.now().isoformat()
-
-        # 群组消息落库
-        group_id = None
-        if isinstance(room, str) and room.startswith("group_"):
-            try:
-                group_id = int(room.split("_", 1)[1])
-            except (ValueError, IndexError):
-                group_id = None
-
-        if group_id:
-            member = db.query_one(
-                "SELECT id FROM group_members WHERE group_id = ? AND user_id = ?",
-                (group_id, user_id),
-            )
-            if not member:
-                emit("error", {"message": "你不是该群成员"})
-                return
-
-        message_id = None
-        try:
-            message_id = db.execute(
-                "INSERT INTO messages (sender_id, group_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                (user_id, group_id, message_type, content, timestamp),
-            )
-        except Exception as exc:
-            logger.error("保存房间消息失败: %s", exc)
-
-        emit(
-            "message",
-            {
-                "id": message_id,
-                "sender": user_id,
-                "senderId": user_id,
-                "message": content,
-                "type": message_type,
-                "timestamp": timestamp,
-            },
-            room=room,
-        )
-
-    @socketio.on("private_message")
-    def handle_private_message(data):
-        """
-        私聊消息（WebSocket 通道）。
-
-        修复：sender 取服务端会话，不信任客户端传值；
-        增加黑名单与接存在性校验。
-        """
-        if not isinstance(data, dict):
-            return
-
-        with _lock:
-            sender_id = _sid_to_user.get(request.sid)
-        if sender_id is None:
-            emit("error", {"message": "未认证"})
-            return
-
-        receiver_id = data.get("receiver") or data.get("receiver_id") or data.get("receiverId")
+            raise ApiError("参数格式不正确", 400)
+        prefix, target = _room_target(data.get("room"))
         content = data.get("message") or data.get("content")
         message_type = data.get("type", "text")
-        client_id = data.get("id")
+        if prefix == "group":
+            message = chat_service.create_group_message(user_id, target, content, message_type)
+            event = _legacy_payload(message)
+            socketio.emit("message", event, room=f"group_{target}")
+        else:
+            message = chat_service.create_private_message(user_id, target, content, message_type)
+            event = _legacy_payload(message)
+            socketio.emit("new_message", event, room=f"user_{target}")
+            socketio.emit("new_message", event, room=f"user_{user_id}")
+        return {"success": True, "messageId": message["id"]}
 
-        if not receiver_id or not isinstance(content, str) or not content.strip():
-            return
-        if len(content) > 1000:
-            emit("error", {"message": "消息过长"})
-            return
-
-        try:
-            receiver_id = int(receiver_id)
-        except (TypeError, ValueError):
-            return
-
-        if receiver_id == sender_id:
-            return
-
-        if not db.query_one("SELECT id FROM users WHERE id = ?", (receiver_id,)):
-            emit("error", {"message": "接收者不存在"})
-            return
-
-        blocked = db.query_one(
-            """
-            SELECT id FROM blacklist
-            WHERE (user_id = ? AND blocked_user_id = ?)
-               OR (user_id = ? AND blocked_user_id = ?)
-            """,
-            (sender_id, receiver_id, receiver_id, sender_id),
+    @socketio.on("private_message")
+    @_guard
+    def handle_private_message(user_id, data):
+        if not isinstance(data, dict):
+            raise ApiError("参数格式不正确", 400)
+        receiver_id = _positive_id(
+            data.get("receiver") or data.get("receiver_id") or data.get("receiverId"), "receiver_id"
         )
-        if blocked:
-            emit("error", {"message": "消息发送失败"})
-            return
-
-        timestamp = data.get("timestamp") or datetime.now().isoformat()
-        if message_type not in ("text", "emoji", "image", "voice", "file"):
-            message_type = "text"
-
-        message_id = client_id
-        try:
-            message_id = db.execute(
-                "INSERT INTO messages (sender_id, receiver_id, type, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                (sender_id, receiver_id, message_type, content, timestamp),
-            )
-        except Exception as exc:
-            logger.error("保存私聊消息失败: %s", exc)
-            if message_id is None:
-                message_id = int(datetime.now().timestamp() * 1000)
-
-        payload = {
-            "id": message_id,
-            "sender": sender_id,
-            "sender_id": sender_id,
-            "senderId": sender_id,
-            "receiver": receiver_id,
-            "receiver_id": receiver_id,
-            "content": content,
-            "message": content,
-            "type": message_type,
-            "timestamp": timestamp,
-            "created_at": timestamp,
-        }
-
-        # 发给接收者与发送者各自的私有房间
-        socketio.emit("new_message", payload, room=f"user_{receiver_id}")
-        socketio.emit("new_message", payload, room=f"user_{sender_id}")
-        logger.info("私聊消息: %s -> %s", sender_id, receiver_id)
+        message = chat_service.create_private_message(
+            user_id, receiver_id, data.get("message") or data.get("content"), data.get("type", "text")
+        )
+        event = _legacy_payload(message)
+        socketio.emit("new_message", event, room=f"user_{receiver_id}")
+        socketio.emit("new_message", event, room=f"user_{user_id}")
+        return {"success": True, "messageId": message["id"]}
 
     @socketio.on("typing")
-    def handle_typing(data):
-        """正在输入状态转发。"""
+    @_guard
+    def handle_typing(user_id, data):
         if not isinstance(data, dict):
-            return
-        with _lock:
-            user_id = _sid_to_user.get(request.sid)
-        if user_id is None:
-            return
-
-        target = data.get("receiver") or data.get("group_id")
-        if not target:
-            return
-        try:
-            target = int(target)
-        except (TypeError, ValueError):
-            return
-
+            raise ApiError("参数格式不正确", 400)
         if data.get("group_id"):
+            target = _positive_id(data["group_id"], "group_id")
+            chat_service.assert_group_member(target, user_id)
             socketio.emit("typing", {"user_id": user_id, "groupId": target}, room=f"group_{target}", skip_sid=request.sid)
         else:
+            target = _positive_id(data.get("receiver") or data.get("receiver_id"), "receiver")
+            chat_service.assert_can_message(user_id, target)
             socketio.emit("typing", {"user_id": user_id}, room=f"user_{target}")
 
     @socketio.on("ping_server")
-    def handle_ping():
+    @_guard
+    def handle_ping(user_id):
         emit("pong", {"timestamp": datetime.now().isoformat()})
 
-    logger.info("WebSocket 事件注册完成")
+    logger.info("Authenticated WebSocket events registered")
