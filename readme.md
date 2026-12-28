@@ -4,6 +4,23 @@ FUCKCHAT 是一个可自行部署的实时聊天应用，面向朋友、小团�
 
 > **本项目已由 Codex 重构。** 3.0 版本采用 React 与 TypeScript 重做前端，并整理 Flask 后端的服务层、数据库入口和实时消息授权流程。
 
+<!-- project-film:start -->
+
+## 90 秒项目短片
+
+<a href=".github/media/promo.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/media/poster.png">
+    <img src=".github/media/preview.gif" alt="FUCKCHAT · 90 秒项目短片" width="960">
+  </picture>
+</a>
+
+[观看完整短片](.github/media/promo.mp4) · [静态封面](.github/media/poster.png) · [中文字幕](.github/media/captions.vtt) · [可编辑源码](.github/media/promo-source.zip)
+
+90 秒 · 1080p · 原创配乐。功能动效采用已标注的示例数据，具体能力与限制以本文档为准。
+
+<!-- project-film:end -->
+
 ## 功能
 
 - 实时私聊和群聊，支持文本、表情、图片、语音及文件消息。

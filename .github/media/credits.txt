@@ -1,0 +1,6 @@
+Project film for FUCKCHAT
+Duration 90 seconds, 1920 × 1080, 24 fps.
+Original motion design and procedural electronic score. No sampled recordings.
+Feature demonstrations and sample data are labeled on screen. Existing interface screenshots are credited in promo-source.zip.
+Project facts reviewed from source commit 53c39383d0e30ae7036c6ec87e19bf7b41c892ae.
+Project status and limits remain as described in the original README.
