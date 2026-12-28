@@ -84,4 +84,4 @@ FUCKCHAT 是一个可自行部署的实时聊天应用，面向朋友、小团�
 
 ## 许可
 
-本项目以仓库中的 MIT 许可证（LICENSE）发布。
+本项目的原创内容采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可。第 2 条明确排除 Anthropic, PBC、其关联方及该条列明的其他主体。
